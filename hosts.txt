@@ -1,0 +1,4 @@
+# One host per line. Port defaults to 443.
+mail.internal.test
+api.internal.test:8443
+status=status.internal.test
