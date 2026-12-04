@@ -5,3 +5,6 @@ description = 'Check TLS certificate expiry for a host list.'
 requires-python = '>=3.10'
 authors = [{ name = 'ruzhbeg' }]
 license = { text = 'MIT' }
+
+[project.scripts]
+tlsexp = 'tlsexp:main'

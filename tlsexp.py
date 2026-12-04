@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
-'''Host list parsing and expiry evaluation for tlsexp.'''
+'''Check TLS certificate expiry for hosts listed in a text file.'''
 
+import argparse
+import csv
 import json
+import socket
+import ssl
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -107,6 +112,27 @@ def evaluate(entry: HostEntry, expires_at: datetime, threshold_days: int, now: d
     return CheckResult(entry=entry, expires_at=expires_at, days_left=days_left, status=status, detail=detail)
 
 
+def fetch_expiry(host: str, port: int, timeout: float) -> datetime:
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    with socket.create_connection((host, port), timeout=timeout) as raw:
+        with context.wrap_socket(raw, server_hostname=host) as tls:
+            cert = tls.getpeercert()
+    if not cert or 'notAfter' not in cert:
+        raise ValueError('certificate has no notAfter field')
+    timestamp = ssl.cert_time_to_seconds(cert['notAfter'])
+    return datetime.fromtimestamp(timestamp, tz=timezone.utc)
+
+
+def check_host(entry: HostEntry, threshold_days: int, timeout: float = 5.0, now: datetime | None = None) -> CheckResult:
+    try:
+        expires_at = fetch_expiry(entry.host, entry.port, timeout)
+    except (OSError, ssl.SSLError, ValueError) as exc:
+        return CheckResult(entry=entry, expires_at=None, days_left=None, status='error', detail=str(exc))
+    return evaluate(entry, expires_at, threshold_days, now)
+
+
 def format_table(results: list[CheckResult]) -> str:
     headers = ('HOST', 'STATUS', 'DAYS', 'EXPIRES', 'DETAIL')
     rows = [headers]
@@ -135,3 +161,57 @@ def format_json(results: list[CheckResult]) -> str:
             'detail': result.detail,
         })
     return json.dumps(payload, indent=2)
+
+
+def write_csv(path: Path, results: list[CheckResult]) -> None:
+    with Path(path).open('w', encoding='utf-8', newline='') as handle:
+        writer = csv.writer(handle)
+        writer.writerow(('host', 'port', 'label', 'status', 'days_left', 'expires_at', 'detail'))
+        for result in results:
+            writer.writerow((
+                result.entry.host,
+                result.entry.port,
+                result.entry.label,
+                result.status,
+                '' if result.days_left is None else result.days_left,
+                result.expires_at.isoformat() if result.expires_at else '',
+                result.detail,
+            ))
+
+
+def has_failures(results: list[CheckResult]) -> bool:
+    return any(result.status != 'ok' for result in results)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog='tlsexp', description='Check TLS certificate expiry for a host list.')
+    parser.add_argument('hosts', type=Path, help='file with one host or host:port per line')
+    parser.add_argument('--days', type=int, default=DEFAULT_DAYS, help='warn below this many days (default: 21)')
+    parser.add_argument('--timeout', type=float, default=5.0, help='connection timeout in seconds (default: 5)')
+    parser.add_argument('--json', action='store_true', help='print JSON instead of a table')
+    parser.add_argument('--csv', type=Path, help='also write results to a CSV file')
+    parser.add_argument('--quiet', action='store_true', help='suppress table and JSON output')
+    args = parser.parse_args(argv)
+    if args.days < 0:
+        parser.error('--days must be zero or greater')
+    if args.timeout <= 0:
+        parser.error('--timeout must be greater than zero')
+    try:
+        entries = load_hosts(args.hosts)
+    except ValueError as exc:
+        print(f'tlsexp: {exc}', file=sys.stderr)
+        return 2
+    results = [check_host(entry, args.days, args.timeout) for entry in entries]
+    if not args.quiet:
+        print(format_json(results) if args.json else format_table(results))
+    if args.csv:
+        try:
+            write_csv(args.csv, results)
+        except OSError as exc:
+            print(f'tlsexp: cannot write {args.csv}: {exc}', file=sys.stderr)
+            return 2
+    return 1 if has_failures(results) else 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
